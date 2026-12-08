@@ -146,9 +146,8 @@ async fn http_connect(
         format!("{target_host}:{target_port}")
     };
 
-    let mut req = format!(
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
-    );
+    let mut req =
+        format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n");
     if let Some((user, pass)) = auth {
         let token = base64_encode(format!("{user}:{pass}").as_bytes());
         req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));

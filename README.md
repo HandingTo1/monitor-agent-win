@@ -1,4 +1,5 @@
-> **免责声明**: 本项目完全由 AI 生成。使用本项目产生的一切后果由使用者自行承担，项目作者不对任何直接或间接损失负责。
+
+ **免责声明**: 本项目完全由 AI 生成。使用本项目产生的一切后果由使用者自行承担，项目作者不对任何直接或间接损失负责。
 
 # monitor-agent
 
@@ -26,6 +27,7 @@
 
 - `src/main.rs`: 参数解析, 配置文件, Windows Service 生命周期, WebSocket 会话, 重连退避和 TCP 探测任务.
 - `src/collect.rs`: 使用 Win32 system information, IP Helper, registry 和文件系统 API 采集指标.
+- `src/proxy.rs`: HTTP CONNECT 与 SOCKS5/SOCKS5H 出站代理隧道支持（含账号密码认证与远端 DNS 解析）.
 - `.github/workflows/ci.yml`: Windows GNU target 的格式检查, 类型检查和 Clippy.
 - `.github/workflows/release.yml`: Windows 静态 release 产物.
 
@@ -36,10 +38,15 @@
 所有服务管理命令都需要以管理员身份运行 PowerShell:
 
 ```powershell
-.\monitor-agent.exe install --server https://example.com --token <token>
+.\monitor-agent.exe install --server [https://example.com](https://example.com) --token <token>
+
+# 通过 HTTP 或 SOCKS5 代理连接 Hub（支持用户名密码认证，如 socks5h://user:pass@127.0.0.1:7890）
+.\monitor-agent.exe install --server [https://example.com](https://example.com) --token <token> --proxy socks5h://127.0.0.1:7890
 ```
 
 `install` 会执行以下操作:
+
+
 
 - 将当前 exe 复制到 `%ProgramData%\monitor-agent\monitor-agent.exe`, Windows Service 始终使用这个副本.
 - 更新共享 exe 时会暂时停止已配置的 agent 实例, 完成后恢复.
@@ -54,25 +61,47 @@
 
 下载新版 exe 文件, 以管理员身份运行 PowerShell:
 
-```powershell
+
+
+PowerShell
+
+```
 .\monitor-agent.exe install
 ```
 
 覆盖更新:
-```powershell
-.\monitor-agent.exe install --server https://example.com --token <token>
+
+
+
+PowerShell
+
+```
+.\monitor-agent.exe install --server [https://example.com](https://example.com) --token <token>
+```
+
+单独修改或清除代理配置（保留其余现有配置）:
+
+
+
+PowerShell
+
+```
+.\monitor-agent.exe install --proxy [http://127.0.0.1:7890](http://127.0.0.1:7890)
+.\monitor-agent.exe install --proxy ""
 ```
 
 ## 服务管理
 
-```powershell
+PowerShell
+
+```
 .\monitor-agent.exe status
 .\monitor-agent.exe start
 .\monitor-agent.exe stop
 .\monitor-agent.exe uninstall
 
 # Manage another independent agent instance.
-.\monitor-agent.exe install --service-name monitor-agent-backup --server https://example.com --token <token>
+.\monitor-agent.exe install --service-name monitor-agent-backup --server [https://example.com](https://example.com) --token <token>
 .\monitor-agent.exe status --service-name monitor-agent-backup
 .\monitor-agent.exe start --service-name monitor-agent-backup
 .\monitor-agent.exe stop --service-name monitor-agent-backup
@@ -81,28 +110,37 @@
 
 `uninstall` 只删除指定服务, 保留对应配置文件, 便于重新安装. 如需删除 token, 请在确认后手动删除 `%ProgramData%\monitor-agent`.
 
+
+
 ## 前台运行
 
 也可以以前台进程运行, 便于调试:
 
-```powershell
-.\monitor-agent.exe --server https://example.com --token <token>
+
+
+PowerShell
+
+```
+.\monitor-agent.exe --server [https://example.com](https://example.com) --token <token>
 ```
 
 ## 环境变量/参数
 
-支持环境变量 `MONITOR_SERVICE_NAME`, `MONITOR_SERVER`, `MONITOR_TOKEN`, `MONITOR_INTERVAL`, `MONITOR_IFACE` 和 `MONITOR_INSECURE`. 配置文件优先于环境变量, 命令行参数优先于配置文件. `MONITOR_NICS` 与 `--nics` 保留为旧配置兼容入口. 重复执行 `install` 且服务名相同会更新该服务和配置; 使用不同服务名即可共存多个 agent.
+支持环境变量 `MONITOR_SERVICE_NAME`, `MONITOR_SERVER`, `MONITOR_TOKEN`, `MONITOR_INTERVAL`, `MONITOR_IFACE`, `MONITOR_INSECURE` 和 `MONITOR_PROXY`（未显式配置时也会回退读取标准 `HTTPS_PROXY` / `ALL_PROXY`）. 配置文件优先于环境变量, 命令行参数优先于配置文件. `MONITOR_NICS` 与 `--nics` 保留为旧配置兼容入口. 重复执行 `install` 且服务名相同会更新该服务和配置; 使用不同服务名即可共存多个 agent.
 
-| 参数 | 默认 | 说明 |
-|---|---:|---|
-| `--server` | 必填 | hub 地址, 也可用配置文件或 `MONITOR_SERVER` |
-| `--token` | 必填 | 节点 token, 也可用配置文件或 `MONITOR_TOKEN` |
-| `--service-name` | `monitor-agent` | Windows Service 名称 |
-| `--config` | `%ProgramData%\monitor-agent\agent.env` | 配置文件路径, 默认按服务名区分 |
-| `--interval` | 1 | 上报间隔, 1-3600 秒 |
-| `--iface` | 空 | 网卡选择, adapter alias 逗号分隔; 正向列表只统计列出的网卡, `-名称` 从默认统计集合中排除, 排除优先 |
-| `--nics` | 空 | 旧参数, 等价于只统计列出的 adapter alias |
-| `--insecure` | 关闭 | 允许远端使用明文 `ws://`, token 会以明文传输 |
+
+
+| **参数**         | **默认**                                | **说明**                                                     |
+| ---------------- | --------------------------------------- | ------------------------------------------------------------ |
+| `--server`       | 必填                                    | hub 地址, 也可用配置文件或 `MONITOR_SERVER`                  |
+| `--token`        | 必填                                    | 节点 token, 也可用配置文件或 `MONITOR_TOKEN`                 |
+| `--service-name` | `monitor-agent`                         | Windows Service 名称                                         |
+| `--config`       | `%ProgramData%\monitor-agent\agent.env` | 配置文件路径, 默认按服务名区分                               |
+| `--interval`     | 1                                       | 上报间隔, 1-3600 秒                                          |
+| `--iface`        | 空                                      | 网卡选择, adapter alias 逗号分隔; 正向列表只统计列出的网卡, `-名称` 从默认统计集合中排除, 排除优先 |
+| `--nics`         | 空                                      | 旧参数, 等价于只统计列出的 adapter alias                     |
+| `--insecure`     | 关闭                                    | 允许远端使用明文 `ws://`, token 会以明文传输                 |
+| `--proxy`        | 空                                      | Hub WebSocket 出站代理地址，支持 `http://[user:pass@]host:port`、`socks5://` 与 `socks5h://`（也可通过 `MONITOR_PROXY` 设置；TCP 探测任务仍直连，传入 `""` 可清除代理） |
 
 ## 上报字段
 
@@ -114,35 +152,59 @@
 
 `Facts` 每 60 秒重采一次. 变化时在当前 WebSocket 会话发送新的 `hello`, 无需等到重连.
 
+
+
 Windows 没有等价的内核 load-average 计数器, `load` 是按 1 / 5 / 15 分钟窗口平滑后的 CPU demand, 单位为逻辑 CPU 数. 磁盘统计 fixed logical drives, 不统计网络盘、光盘和可移动盘.
 
-每个地址族上报最可公网路由的本机地址. WireGuard 隧道 (adapter alias 为 `wg*` 或含 `wireguard`) 上的公网 IPv6 会上报, 隧道自身的私网地址除外; Cloudflare WARP 的共享段 `2606:4700::/32` 在任何网卡上都不作为本机地址上报. 本机 IPv4 为私网地址时, agent 会在会话之外向 hub 的 `/api/agent/echo` 另开一条只握手的短连接, 让面板显示该节点另一地址族的出口 (需要 hub 1.4.1 及以上; 失败每 30 秒重试, 最多 3 次, 不影响正常上报).
+
+
+每个地址族上报最可公网路由的本机地址. WireGuard 隧道 (adapter alias 为 `wg*` 或含 `wireguard`) 上的公网 IPv6 会上报, 隧道自身的私网地址除外; Cloudflare WARP 的共享段 `2606:4700::/32` 在任何网卡上都不作为本机地址上报. 本机 IPv4 为私网地址时, agent 会在会话之外向 hub 的 `/api/agent/echo` 另开一条只握手的短连接, 让面板显示该节点另一地址族的出口 (需要 hub 1.4.1 及以上; 失败每 30 秒重试, 最多 3 次, 不影响正常上报；启用 `--proxy` 时跳过该直连探测).
+
+
 
 ## 网卡选择
 
-默认过滤 loopback、容器、隧道和常见虚拟网卡. 
-`--iface` 的正向列表替换默认过滤规则, `-alias` 从默认集合中排除网卡, 排除优先于列出. 
+默认过滤 loopback、容器、隧道和常见虚拟网卡.
+
+`--iface` 的正向列表替换默认过滤规则, `-alias` 从默认集合中排除网卡, 排除优先于列出.
+
 名称精确匹配 Windows adapter alias; 多个名称用逗号分隔, alias 含空格时请给整个参数加引号. 不存在的正向名称会在启动时提示, 并按 0 字节统计. 空 `--iface` 恢复默认规则.
+
+
 
 可以通过在 Powershell中执行 `netsh.exe interface show interface` 列出网卡.
 
+
+
 仅监听`以太网`:
 
-```powershell
-.\monitor-agent.exe install --server https://example.com --token <token> --iface "以太网"
+
+
+PowerShell
+
+```
+.\monitor-agent.exe install --server [https://example.com](https://example.com) --token <token> --iface "以太网"
 ```
 
 不监听`以太网`:
 
-```powershell
-.\monitor-agent.exe install --server https://example.com --token <token> --iface "-以太网"
+
+
+PowerShell
+
+```
+.\monitor-agent.exe install --server [https://example.com](https://example.com) --token <token> --iface "-以太网"
 ```
 
 ## 构建和验证
 
 需要 Rust stable 和 `x86_64-w64-mingw32-gcc`:
 
-```bash
+
+
+Bash
+
+```
 cargo fmt --all --check
 cargo check --locked --target x86_64-pc-windows-gnu
 cargo clippy --locked --target x86_64-pc-windows-gnu --all-targets -- -D warnings
@@ -150,6 +212,8 @@ RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --targe
 ```
 
 release 产物为 `monitor-agent-x86_64-pc-windows-gnu.exe`.
+
+
 
 ## 许可
 

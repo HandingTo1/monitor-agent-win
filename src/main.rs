@@ -1,6 +1,7 @@
 //! monitor-agent: reports one host to a monitor hub over WebSocket.
 
 mod collect;
+mod proxy;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -29,6 +30,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use collect::{Collector, Ifaces};
+use proxy::ProxyConfig;
 use windows_service::{
     define_windows_service,
     service::{
@@ -52,6 +54,8 @@ struct Args {
     /// Permits plain HTTP to a hub reached at ip:port with no TLS in front.
     /// Off by default: the token would otherwise travel in the clear.
     insecure: bool,
+    /// Optional HTTP CONNECT or SOCKS5 proxy for the hub WebSocket session.
+    proxy: Option<ProxyConfig>,
     config_path: PathBuf,
 }
 
@@ -86,7 +90,8 @@ Options:
   --nics <list>        Legacy alias: count only these adapter aliases
   --insecure           Allow plain ws:// to a remote hub; the token travels
                        in the clear. Only for a hub reached at ip:port with
-                       no TLS in front."#;
+                       no TLS in front.
+  --proxy <url>        Proxy for hub WebSocket (http://, socks5://, socks5h://)"#;
 
 fn usage() -> ! {
     eprintln!("monitor-agent {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
@@ -101,7 +106,8 @@ fn parse_options<I>(args: I) -> Result<Args>
 where
     I: IntoIterator<Item = String>,
 {
-    let (mut server, mut token, mut interval, mut iface, mut insecure) = (None, None, None, None, None);
+    let (mut server, mut token, mut interval, mut iface, mut insecure, mut proxy) =
+        (None, None, None, None, None, None);
     let mut config_path = None;
     let mut explicit_config = false;
     let mut service_name = None;
@@ -122,6 +128,7 @@ where
             "--iface" => iface = Some((value()?, false)),
             "-nics" | "--nics" => iface = Some((value()?, true)),
             "--insecure" => insecure = Some(true),
+            "--proxy" => proxy = Some(value()?),
             "-h" | "--help" => usage(),
             other => bail!("unknown argument: {other}"),
         }
@@ -172,7 +179,26 @@ where
             },
         },
     };
-    Ok(Args { server, token, interval: interval.clamp(1, 3600), ifaces, service_name, insecure, config_path })
+    let proxy_raw = proxy
+        .or_else(|| config_value("MONITOR_PROXY").map(str::to_owned))
+        .or_else(|| {
+            ["MONITOR_PROXY", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+                .iter()
+                .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
+        })
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let proxy = proxy_raw.as_deref().map(ProxyConfig::parse).transpose()?;
+    Ok(Args {
+        server,
+        token,
+        interval: interval.clamp(1, 3600),
+        ifaces,
+        service_name,
+        insecure,
+        proxy,
+        config_path,
+    })
 }
 
 fn default_config_path(service_name: &str) -> PathBuf {
@@ -259,20 +285,23 @@ fn validate_config_value(name: &str, value: &str) -> Result<()> {
 }
 
 fn write_config(args: &Args) -> Result<()> {
+    let proxy_str = args.proxy.as_ref().map_or("", |p| p.raw.as_str());
     validate_config_value("server", &args.server)?;
     validate_config_value("token", &args.token)?;
     validate_config_value("iface", args.ifaces.spec())?;
+    validate_config_value("proxy", proxy_str)?;
     if let Some(parent) = args.config_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let content = format!(
-        "MONITOR_SERVICE_NAME={}\nMONITOR_SERVER={}\nMONITOR_TOKEN={}\nMONITOR_INTERVAL={}\nMONITOR_IFACE={}\nMONITOR_INSECURE={}\n",
+        "MONITOR_SERVICE_NAME={}\nMONITOR_SERVER={}\nMONITOR_TOKEN={}\nMONITOR_INTERVAL={}\nMONITOR_IFACE={}\nMONITOR_INSECURE={}\nMONITOR_PROXY={}\n",
         args.service_name,
         args.server,
         args.token,
         args.interval,
         args.ifaces.spec(),
         if args.insecure { 1 } else { 0 },
+        proxy_str,
     );
     fs::write(&args.config_path, content)?;
     harden_config(&args.config_path)
@@ -866,6 +895,9 @@ async fn run_agent(args: Args, mut shutdown: watch::Receiver<bool>) -> Result<()
         agent_log!("interface {iface} is not listed by the operating system; it is counted as 0 bytes");
     }
     agent_log!("counting traffic on: {}", collector.counted_ifaces().join(", "));
+    if let Some(proxy) = &args.proxy {
+        agent_log!("using proxy: {}", proxy.display_safe());
+    }
     let mut wait = 0u64;
 
     loop {
@@ -873,8 +905,16 @@ async fn run_agent(args: Args, mut shutdown: watch::Receiver<bool>) -> Result<()
             return Ok(());
         }
         let mut connected = None;
-        let result =
-            session(&url, &args.token, &mut collector, args.interval, &mut connected, &mut shutdown).await;
+        let result = session(
+            &url,
+            &args.token,
+            args.proxy.as_ref(),
+            &mut collector,
+            args.interval,
+            &mut connected,
+            &mut shutdown,
+        )
+        .await;
         if *shutdown.borrow() {
             return Ok(());
         }
@@ -942,6 +982,7 @@ const FACTS_RECHECK: Duration = Duration::from_secs(60);
 async fn session(
     url: &str,
     token: &str,
+    proxy: Option<&ProxyConfig>,
     collector: &mut Collector,
     interval: u64,
     connected: &mut Option<Instant>,
@@ -960,24 +1001,38 @@ async fn session(
     let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
     let mut facts = collector.facts();
     let connect = async {
-        let stream = dial(&host, port, prefers_ipv4(&facts.ipv4)).await?;
-        let peer = stream.peer_addr()?;
+        let (stream, peer_label) = match proxy {
+            Some(proxy_cfg) => {
+                let stream = proxy::dial_via_proxy(proxy_cfg, &host, port).await?;
+                (stream, format!("{host}:{port} via {}", proxy_cfg.display_safe()))
+            }
+            None => {
+                let stream = dial(&host, port, prefers_ipv4(&facts.ipv4)).await?;
+                let peer = stream.peer_addr()?;
+                (stream, peer.to_string())
+            }
+        };
+        let peer_v6 = stream.peer_addr().map(|a| a.is_ipv6()).unwrap_or(false);
         let (ws, _) = tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), None)
             .await
             .context("handshake")?;
-        anyhow::Ok((ws, peer))
+        anyhow::Ok((ws, peer_label, peer_v6))
     };
     let connect_result = tokio::select! {
         result = tokio::time::timeout(CONNECT_DEADLINE, connect) => result,
         _ = shutdown.changed() => return Ok(()),
     };
-    let (mut ws, peer) = connect_result
+    let (mut ws, peer_label, peer_v6) = connect_result
         .map_err(|_| anyhow!("no connection after {}s", CONNECT_DEADLINE.as_secs()))?
         .context("connect")?;
-    agent_log!("connected to {peer}");
+    agent_log!("connected to {peer_label}");
     *connected = Some(Instant::now());
+    let use_proxy = proxy.is_some();
     let glimpse_from = |facts: &collect::Facts| {
-        if let Some(v6) = glimpse_family(peer.is_ipv6(), &facts.ipv4, &facts.ipv6) {
+        if use_proxy {
+            return;
+        }
+        if let Some(v6) = glimpse_family(peer_v6, &facts.ipv4, &facts.ipv6) {
             tokio::spawn(glimpse(url.to_owned(), token.to_owned(), host.clone(), port, v6));
         }
     };
@@ -1709,5 +1764,30 @@ mod tests {
         let flood = (0..500).map(|id| task(id, "f:6", 60)).collect();
         respawn_ping_tasks(&mut running, flood, &tx);
         assert_eq!(running.len(), MAX_PING_TASKS, "the hub does not choose how many probes run");
+    }
+
+    #[test]
+    fn proxy_option_parses_and_allows_clearing() {
+        let parsed = parse_options([
+            "--server".into(),
+            "https://hub.example.com".into(),
+            "--token".into(),
+            "secret".into(),
+            "--proxy".into(),
+            "socks5h://127.0.0.1:7890".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.proxy.unwrap().display_safe(), "socks5h://127.0.0.1:7890");
+
+        let cleared = parse_options([
+            "--server".into(),
+            "https://hub.example.com".into(),
+            "--token".into(),
+            "secret".into(),
+            "--proxy".into(),
+            "".into(),
+        ])
+        .unwrap();
+        assert!(cleared.proxy.is_none());
     }
 }
